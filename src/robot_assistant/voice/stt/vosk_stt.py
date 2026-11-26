@@ -1,0 +1,141 @@
+"""
+Live microphone speech-to-text using Vosk 0.22.
+Continuous streaming with partial and final transcription.
+Supports pulling raw audio from a network WebSocket if PI_AUDIO_STREAM_URL is set.
+"""
+
+import json
+import os
+import queue
+import sys
+import asyncio
+import threading
+import websockets
+
+import sounddevice as sd
+from vosk import Model, KaldiRecognizer
+
+SAMPLE_RATE = 16000
+from robot_assistant.paths import MODELS_DIR
+MODEL_PATH = os.getenv("VOSK_MODEL_PATH", str(MODELS_DIR / "vosk"))
+
+audio_queue: queue.Queue = queue.Queue()
+
+
+def _is_valid_vosk_model_dir(model_path: str) -> bool:
+    """Return True when directory looks like a Vosk model root."""
+    required_subdirs = ("am", "conf", "graph")
+    return all(os.path.isdir(os.path.join(model_path, name)) for name in required_subdirs)
+
+
+def _audio_callback(indata, frames, time_info, status):
+    """Callback for sounddevice to enqueue raw audio data."""
+    if status:
+        print(f"[STT] Audio status: {status}", file=sys.stderr)
+    audio_queue.put(bytes(indata))
+
+
+def create_recognizer(model_path: str = MODEL_PATH) -> KaldiRecognizer:
+    """Load the Vosk model and return a KaldiRecognizer."""
+    if not os.path.isdir(model_path):
+        raise FileNotFoundError(
+            f"Vosk model not found at '{model_path}'. "
+            "Download a model from https://alphacephei.com/vosk/models "
+            "and extract it into the vosk_model/ directory."
+        )
+
+    if not _is_valid_vosk_model_dir(model_path):
+        visible_entries = [entry for entry in os.listdir(model_path) if not entry.startswith(".")]
+        found = ", ".join(sorted(visible_entries)[:8]) if visible_entries else "(empty directory)"
+        raise FileNotFoundError(
+            f"Invalid Vosk model layout at '{model_path}'. "
+            "Expected subfolders: am/, conf/, graph/. "
+            f"Found: {found}. "
+            "If you extracted a zip, move the model contents (not just the parent folder) into this path."
+        )
+
+    try:
+        model = Model(model_path)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load Vosk model from '{model_path}'. "
+            "The model may be incomplete/corrupted or built for a different Vosk version."
+        ) from exc
+
+    return KaldiRecognizer(model, SAMPLE_RATE)
+
+
+def _websocket_audio_worker(ws_url):
+    """Background thread to fetch audio bytes from the Pi's WebSocket."""
+    async def fetch_audio():
+        while True:
+            try:
+                print(f"[STT Network] Connecting to {ws_url}...")
+                async with websockets.connect(ws_url) as ws:
+                    print("[STT Network] Connected! Receiving audio stream.")
+                    while True:
+                        data = await ws.recv()
+                        audio_queue.put(data)
+            except Exception as e:
+                print(f"[STT Network] Connection lost: {e}. Retrying in 3s...")
+                await asyncio.sleep(3)
+                
+    asyncio.run(fetch_audio())
+
+
+def listen(recognizer: KaldiRecognizer, on_partial=None, on_result=None):
+    """
+    Start continuous microphone streaming.
+
+    Parameters
+    ----------
+    recognizer : KaldiRecognizer
+        The Vosk recognizer instance.
+    on_partial : callable, optional
+        Called with partial transcription text.
+    on_result : callable, optional
+        Called with final transcription text. Return False to stop listening.
+    """
+    pi_audio_stream = os.environ.get("PI_AUDIO_STREAM_URL")
+    
+    if pi_audio_stream:
+        # Start a background thread to fetch data from the websocket
+        threading.Thread(target=_websocket_audio_worker, args=(pi_audio_stream,), daemon=True).start()
+        print(f"[STT] Listening via Network Stream: {pi_audio_stream} (Ctrl+C to stop)")
+        _process_audio_queue(recognizer, on_partial, on_result)
+    else:
+        # Local Microphone fallback
+        with sd.RawInputStream(
+            samplerate=SAMPLE_RATE,
+            blocksize=8000,
+            dtype="int16",
+            channels=1,
+            callback=_audio_callback,
+        ):
+            print("[STT] Listening via Local Mic… (Ctrl+C to stop)")
+            _process_audio_queue(recognizer, on_partial, on_result)
+
+
+def _process_audio_queue(recognizer, on_partial, on_result):
+    while True:
+        data = audio_queue.get()
+        if recognizer.AcceptWaveform(data):
+            result = json.loads(recognizer.Result())
+            text = result.get("text", "").strip()
+            if text and on_result:
+                if on_result(text) is False:
+                    break
+        else:
+            partial = json.loads(recognizer.PartialResult())
+            partial_text = partial.get("partial", "").strip()
+            if partial_text and on_partial:
+                on_partial(partial_text)
+
+
+if __name__ == "__main__":
+    rec = create_recognizer()
+    listen(
+        rec,
+        on_partial=lambda t: print(f"  (partial) {t}"),
+        on_result=lambda t: print(f"  >> {t}"),
+    )

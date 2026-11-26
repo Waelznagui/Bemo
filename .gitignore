@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+htmlcov/
+.coverage
+
+# Frontend
+node_modules/
+dashboard/dist/
+.vite/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Runtime and personal data
+data/**
+!data/uploads/
+!data/uploads/.gitkeep
+!data/chroma/
+!data/chroma/.gitkeep
+!data/faces/
+!data/faces/.gitkeep
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.mp3
+*.faiss
+*.pkl
+
+# Downloaded models
+models/**
+!models/README.md
+!models/vosk/
+!models/vosk/.gitkeep
+*.gguf
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
